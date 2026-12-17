@@ -45,6 +45,29 @@ selection and restoration in the operation.
 [`src/fixture.rs`](src/fixture.rs) generates or reads inputs and checks results.
 [`src/main.rs`](src/main.rs) handles the command line, validation and timings.
 
+## Skewed indexes on Linux
+
+The optional [bucketed probe](examples/bucketed_probe.rs) groups matrices
+with similar selection counts. It uses `index_select` and `dot_general`
+with the released dependencies pinned in this workspace. The probe checks
+the output, squared loss, and all matrix derivatives against the scalar
+reference before collecting samples.
+
+From the workspace root, run the small correctness check.
+
+```sh
+RAYON_NUM_THREADS=1 cargo run --locked --release -p indexed_matvec \
+  --example bucketed_probe -- - bucketed 0 0
+```
+
+To compare the `sampled`, `prepared`, and `bucketed` routes, replace
+`-` with the same binary input file, select each route in a separate
+invocation, and pass the number of repetitions and warmup milliseconds.
+The executable reports its CPU affinity on Linux. Use `taskset` and
+`RAYON_NUM_THREADS=1` for a serial comparison. The `prepared` route reports
+its one-time plan setup separately. The manual `bucketed` route builds its
+grouping during each forward pass.
+
 ## Optional cross-language check on Linux
 
 Use Python 3 with NumPy and CPU PyTorch, Julia with its standard libraries,

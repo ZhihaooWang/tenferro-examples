@@ -224,4 +224,5 @@ fn invalid_data(message: impl Into<String>) -> Box<dyn std::error::Error> {
 }
 
 #[cfg(test)]
+#[path = "fixture/tests.rs"]
 mod tests;
