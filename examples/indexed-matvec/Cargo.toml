@@ -1,0 +1,16 @@
+[package]
+name = "indexed_matvec"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Indexed matrix-vector products with eager autodiff"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tenferro-ad.workspace = true
+tenferro-cpu.workspace = true
+tenferro-einsum = { workspace = true, features = ["autodiff"] }
+tenferro-runtime.workspace = true
+tenferro-tensor.workspace = true
