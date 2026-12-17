@@ -220,3 +220,193 @@ PYTHON
 Run the diagnostic command from each temporary workspace to collect paired
 Rust timings. PyTorch and Julia are cross-language references. Numerical
 results and timing limits are recorded in the [work log](../../docs/worklogs/indexed-matvec.md).
+
+### Contiguous column copies
+
+The optional column-copy comparison fixes tenferro at the #3165 merge on
+both sides. It compares two copies of the published `strided-basic 0.18.0`
+source, with only `src/gather_plan.rs` patched on the candidate side. The
+patch comes from the still-open proposal pinned below. The release workspace
+and CI use crates.io tenferro 0.14.0. [strided-rs #596](https://github.com/tensor4all/strided-rs/pull/596)
+
+This comparison isolates contiguous column copies in the stack layout used
+by eager sampled einsum. The B = 512 trace also reaches the column-copy
+path in the manually grouped route's output restoration. See the
+[work log](../../docs/worklogs/indexed-matvec.md) for the trace coverage,
+numerical agreement, and timing limits.
+
+Start in the examples checkout with `CPU` set as above. Provide absolute
+paths to clones containing the commits below as `TENFERRO_REPO` and
+`STRIDED_REPO`, and to the cached crates.io archive
+`strided-basic-0.18.0.crate` as `STRIDED_ARCHIVE`. Fetch the proposal's
+`refs/pull/596/head` into the strided clone if the candidate commit is
+missing. Set `PAIR_LOCK` to the historical lock from the #3165 comparison
+to reproduce the recorded dependency resolution.
+
+```bash
+set -euo pipefail
+pair=$(mktemp -d)
+E=examples/indexed-matvec
+tf=0b30a6cdad8b522044582b05a0b331b96f208be3
+sb=7f57d009618ceff064a0a964c50328ea505dbad7
+sc=911f6c7072037626684530b1c528c16038df1133
+archive_sha=a6719a2b3596596506a9e99febd0ee69222ff2ed4379692d277580a7bbb621df
+patch_sha=bac162cbe95f027590af04b269981aa5dcb62e8ed14926d8a3fb7ddcb20c9c6f
+patch="$pair/column-copy.patch"
+mkdir "$pair/tenferro"
+example=$(git rev-parse HEAD)
+printf '%s\n' "$example" > "$pair/example-revision.txt"
+git -C "$TENFERRO_REPO" rev-parse "$tf^{commit}" > "$pair/tenferro-revision.txt"
+git -C "$STRIDED_REPO" rev-parse "$sb^{commit}" "$sc^{commit}" > "$pair/strided-revisions.txt"
+git -C "$TENFERRO_REPO" archive "$tf" | tar -x -C "$pair/tenferro"
+git -C "$STRIDED_REPO" diff "$sb" "$sc" -- strided-basic/src/gather_plan.rs > "$patch"
+printf '%s  %s\n' "$patch_sha" "$patch" | sha256sum -c -
+printf '%s  %s\n' "$archive_sha" "$STRIDED_ARCHIVE" | sha256sum -c -
+
+for side in baseline candidate; do
+  d="$pair/$side"
+  mkdir -p "$d/vendor/strided-basic"
+  git archive "$example" "$E" | tar -x -C "$d"
+  tar -xf "$STRIDED_ARCHIVE" --strip-components=1 -C "$d/vendor/strided-basic"
+  {
+    cat <<'TOML'
+[workspace]
+resolver = "2"
+members = ["examples/indexed-matvec"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+TOML
+    for crate in tenferro-ad tenferro-cpu tenferro-einsum tenferro-runtime tenferro-tensor; do
+      printf '%s = { path = "../tenferro/crates/%s" }\n' "$crate" "$crate"
+    done
+    cat <<'TOML'
+
+[patch.crates-io]
+strided-basic = { path = "vendor/strided-basic" }
+TOML
+  } > "$d/Cargo.toml"
+done
+
+old="$pair/baseline/vendor/strided-basic"
+new="$pair/candidate/vendor/strided-basic"
+(
+  cd "$new"
+  export GIT_CEILING_DIRECTORIES="$pair/candidate/vendor"
+  git apply --check -p2 "$patch"
+  git apply -p2 "$patch"
+  git apply --reverse --check -p2 "$patch"
+)
+diff -qr "$old" "$new" > "$pair/vendor.diff" || test "$?" = 1
+printf 'Files %s/src/gather_plan.rs and %s/src/gather_plan.rs differ\n' "$old" "$new" |
+  cmp - "$pair/vendor.diff"
+cmp "$pair/baseline/Cargo.toml" "$pair/candidate/Cargo.toml"
+
+base="$pair/baseline/Cargo.toml"
+if [ -n "${PAIR_LOCK:-}" ]; then
+  seed_sha=b1a2973e0523320156fc17de497e867d96ff1390cd02a8c1856acb16afa5b889
+  printf '%s  %s\n' "$seed_sha" "$PAIR_LOCK" | sha256sum -c -
+  cp "$PAIR_LOCK" "$pair/baseline/Cargo.lock"
+  cargo +1.100.0 tree --offline --manifest-path "$base" -p indexed_matvec -e features \
+    > "$pair/lock-resolution.txt"
+  diff -u "$PAIR_LOCK" "$pair/baseline/Cargo.lock" > "$pair/lock.diff" || test "$?" = 1
+  lock_sha=79a5e552b0e1ce82d1024d047c43cab632b8e6e6a18dfce5c628772289287e33
+  printf '%s  %s\n' "$lock_sha" "$pair/baseline/Cargo.lock" | sha256sum -c -
+else
+  cargo +1.100.0 generate-lockfile --manifest-path "$base"
+fi
+cp "$pair/baseline/Cargo.lock" "$pair/candidate/Cargo.lock"
+
+for side in baseline candidate; do
+  d="$pair/$side"
+  args=(--locked --manifest-path "$d/Cargo.toml")
+  export CARGO_TARGET_DIR="$d/target"
+  cargo +1.100.0 tree "${args[@]}" -p indexed_matvec -e features > "$d/features.txt"
+  cargo +1.100.0 tree "${args[@]}" -i strided-basic@0.18.0 > "$d/overlay.txt"
+  expected="strided-basic v0.18.0 ($d/vendor/strided-basic)"
+  test "$(head -n1 "$d/overlay.txt")" = "$expected"
+  sed -n 's/^.*\(strided-basic v.*\)$/\1/p' "$d/features.txt" |
+    sed 's/ (\*)$//' | sort -u > "$d/strided-basic-packages.txt"
+  printf '%s\n' "$expected" | cmp - "$d/strided-basic-packages.txt"
+  sed "s|$d|<workspace>|g" "$d/features.txt" > "$d/features.normalized.txt"
+  cargo +1.100.0 test "${args[@]}" --release -p indexed_matvec
+  cargo +1.100.0 build "${args[@]}" --release -p indexed_matvec
+done
+cmp "$pair/baseline/features.normalized.txt" "$pair/candidate/features.normalized.txt"
+cmp "$pair/baseline/Cargo.lock" "$pair/candidate/Cargo.lock"
+sha256sum "$patch" "$pair/"*/Cargo.lock "$pair/"*/target/release/indexed_matvec
+```
+
+Inspect the matched feature trees for the resolved `strided` and
+`threadteam` versions and features. In the seeded resolution,
+Cargo changes the registry identity of `strided-basic 0.18.0` to the
+local overlay. Review `lock.diff` for this single package source change
+and its rendered dependency references. Without the historical lock,
+resolve dependencies once with the same source patch and share the new
+lock across both builds. Fresh offline resolution may fail when
+`pin-project-lite 0.2.17` is the only cached version and is yanked. Use
+the historical seed with its dependencies cached, or allow Cargo to fetch
+dependencies for the fresh shared lock.
+
+Generate the shared inputs once in the scratch directory. Hash each input
+outside the example before and after both invocations. The Rust command
+reports the digest it receives.
+
+```bash
+export RAYON_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 JULIA_NUM_THREADS=1
+python3 -B "$pair/baseline/$E/fixture.py" "$pair/inputs" > "$pair/fixture-hashes.json"
+for b in 64 512 2048; do
+  fixture="$pair/inputs/batch-$b.bin"
+  digest=$(sha256sum "$fixture" | cut -d' ' -f1)
+  for side in baseline candidate; do
+    d="$pair/$side"
+    printf '%s  %s\n' "$digest" "$fixture" | sha256sum -c -
+    taskset -c "$CPU" "$d/target/release/indexed_matvec" --input "$fixture" \
+      --fixture-sha256 "$digest" --repeats 1 > "$d/$b-0-rust.json" 2> "$d/$b.stderr"
+    printf '%s  %s\n' "$digest" "$fixture" | sha256sum -c -
+  done
+done
+before_check="$pair/baseline"
+merged_check="$pair/candidate"
+```
+
+Run the Python comparison from the #3165 recipe with these report
+directories to check every corresponding output, loss and matrix
+derivative. Each input invocation runs the independent scalar check too.
+
+For the B = 512 path trace, copy the candidate manifest, lock and sources
+to a fresh scratch workspace next to both builds.
+
+```bash
+trace=$(mktemp -d "$pair/trace.XXXXXX")
+cp "$pair/candidate/"{Cargo.toml,Cargo.lock} "$trace/"
+cp -R "$pair/candidate/"{examples,vendor} "$trace/"
+```
+
+In the trace copy alone, add `eprintln!("route={}", route.name());` just
+inside `for route in Route::ALL {` in the example's `src/main.rs`. Add
+`eprintln!("column-copy rows={rows}");` just before the
+`self.execute_column_copy(dest, operand, start_indices, rows, exec);` call
+in `vendor/strided-basic/src/gather_plan.rs`. Then build and collect one
+pinned report with that copy.
+
+```bash
+CARGO_TARGET_DIR="$trace/target" cargo +1.100.0 build --locked --release \
+  --manifest-path "$trace/Cargo.toml" -p indexed_matvec
+cmp "$trace/Cargo.lock" "$pair/candidate/Cargo.lock"
+fixture="$pair/inputs/batch-512.bin"
+digest=$(sha256sum "$fixture" | cut -d' ' -f1)
+printf '%s  %s\n' "$digest" "$fixture" | sha256sum -c -
+taskset -c "$CPU" "$trace/target/release/indexed_matvec" \
+  --input "$fixture" --fixture-sha256 "$digest" --repeats 1 \
+  > "$trace/report.json" 2> "$trace/stderr.txt"
+printf '%s  %s\n' "$digest" "$fixture" | sha256sum -c -
+cat "$trace/stderr.txt"
+```
+
+Check the sampled route sections for `column-copy rows=24` (packing) and
+`column-copy rows=16` (restoration). The trace build is for path
+verification. The timed comparison uses the uninstrumented binaries.
