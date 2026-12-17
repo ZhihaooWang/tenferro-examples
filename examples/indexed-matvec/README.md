@@ -300,7 +300,7 @@ new="$pair/candidate/vendor/strided-basic"
   git apply -p2 "$patch"
   git apply --reverse --check -p2 "$patch"
 )
-diff -qr "$old" "$new" > "$pair/vendor.diff" || test "$?" = 1
+LC_ALL=C diff -qr "$old" "$new" > "$pair/vendor.diff" || test "$?" = 1
 printf 'Files %s/src/gather_plan.rs and %s/src/gather_plan.rs differ\n' "$old" "$new" |
   cmp - "$pair/vendor.diff"
 cmp "$pair/baseline/Cargo.toml" "$pair/candidate/Cargo.toml"
