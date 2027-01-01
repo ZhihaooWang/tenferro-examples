@@ -166,3 +166,118 @@ Two minor API ergonomics notes from building both routes:
 Real Clebsch–Gordan coefficients with a rotation-equivariance test, as well as
 comparing against a fused `strided-multilinear` sparse message-passing kernel
 on the same fixture, are left for follow-up PRs.
+
+## Offline two-interaction energy and forces
+
+```sh
+cargo run --locked --release -p mace -- --ef-smoke
+```
+
+This serial f64 fixture needs no checkpoint or network. It exercises vector
+messages, distance-dependent density, species-weighted degree 1–3 products,
+a residual, two readouts and a smooth pair term. The reverse path is explicit
+and does not use the traced AD demonstration. The JSON line contains
+`subset_sha256`, `energy` (eV), and atom-ordered `forces` (eV/Å).
+`subset_sha256` is the SHA-256 of the canonical little-endian binary frame
+descriptor (`b"mace-frame-v1\0" || pbc[3] || cell[3][3] (f64 LE) || natoms (u64 LE) || species[N] (u32 LE) || positions[N][3] (f64 LE)`,
+with `-0.0` normalized to `+0.0`).
+
+The fixture is not a MACE-MP-0b3 model or a performance comparison.
+
+## Local export replay (`mace-mp0b-runtime-plan-v1` and `mace-ef-example-v1`)
+
+### Production `mace-mp0b-runtime-plan-v1` route
+
+```sh
+python3.11 examples/mace/convert_ef.py /path/to/mp0b.e3rs --out /tmp/mp0b-replay
+cargo run --locked --release -p mace -- --ef-model /tmp/mp0b-replay/model.json --frames frames.json --dtype f64
+cargo run --locked --release -p mace -- --ef-model /tmp/mp0b-replay/model.json --frames frames.json --dtype f32
+```
+
+The converter validates a local `.e3rs` export directory (`manifest.toml` with
+`architecture = "mace-lite-v1"`, `[mace_lite].model`, `geometry.cutoff = 6.0`,
+`spherical_harmonics.l_max = 3`, `normalization = "component"`,
+`mp0b_runtime_plan.schema_version = "mace-mp0b-runtime-plan-v1"`, and
+`[[tensors]]` SHA-256 checksums, byte lengths, shapes, and finiteness) and
+emits `model.json` (replay metadata) plus `weights.bin` (flat little-endian
+`f64` weights). No messages, distances, derivatives, or forces enter the
+converter, and no checkpoint assets or network calls are required by the
+repository.
+
+In Rust (`src/geometry.rs`, `src/radial.rs`, `src/interaction.rs`,
+`src/product.rs`, `src/mp0b.rs`, `src/replay.rs`), evaluation runs serially
+without graph recording, AD rule registration, or `llmlip` runtime
+dependencies:
+- **Geometry**: periodic multi-image directed neighbor construction (excluding
+  the zero-shift self-edge, retaining nonzero periodic self-images, preserving
+  isolated nodes, rejecting coincident points) when `edges` is omitted from a
+  frame, or fixed directed edges when supplied; component-normalized real
+  spherical harmonics through `l = 3` (16 components) with normalized-direction
+  derivative (`DISTANCE_EPS = 1e-12`).
+- **Radial & pair**: Agnesi distance transform, 10 Bessel features, polynomial
+  cutoff on the raw distance (6 Å), ZBL pair repulsion (`0.5` per directed
+  edge), 4-layer scaled-SiLU radial MLPs (`10 -> 64 -> 64 -> 64 -> 512 / 1280`),
+  and per-layer density networks (`tanh(z^2)` summed per receiver).
+- **Interactions & products**: Layer 0 (`128` embedding -> `128` linear_up ->
+  `512` radial weights -> `2048` sparse CG `conv_tp` -> per-degree linear +
+  `1/(1 + rho)` -> species-conditioned selector -> degree 1–3 scalar+vector
+  `Product<T>` -> `512` outputs) and Layer 1 (`512` -> `512` linear_up ->
+  `1280` radial weights -> `5120` sparse CG `conv_tp` -> 10-to-4 projection +
+  `1/(1 + rho)` -> degree 1–3 scalar `Product<T>` -> `128` linear +
+  species-conditioned residual skip -> `128` outputs).
+- **Readouts & assembly**: Readout 0 (`128 -> 1` linear) and Readout 1
+  (`128 -> 16 -> 1` scaled SiLU), assembled as
+  `atomic_energy[t] + scale * (pair_node_energy + readout0 + readout1) + shift`
+  with Kahan compensated `f64` summation. Explicit reverse accumulates both
+  radial-weight and density derivatives and scatters each edge once into `f64`
+  forces.
+- **Precision & thread budget**: serial (1 thread, no global pool); `--dtype`
+  selects `f32` or `f64` for interaction, product, readout, and radial MLP
+  compute, while geometry, radial basis/ZBL sampling, spherical-harmonic VJP,
+  final edge force scatter, and Kahan total-energy summation run in `f64`.
+- **Units & output**: positions/cell in Å, energy in eV, forces in eV/Å; one
+  JSON line per frame (`subset_sha256`, `energy`, `forces`).
+
+### Synthetic `mace-ef-example-v1` export and offline end-to-end check
+
+```sh
+python3.11 examples/mace/convert_ef.py /path/to/example_export > model.json
+cargo run --locked --release -p mace -- --ef-model model.json --frames frames.json --dtype f64
+python3.11 examples/mace/test_replay.py target/release/mace
+```
+
+`convert_ef.py` also accepts the small `schema = "mace-ef-example-v1"`
+(`normalization = "density-plus-one"`) manifest used by the offline smoke
+replay. `test_replay.py` generates both a synthetic `mace-ef-example-v1`
+export and a full-production-dimension (`89` species, `128` features)
+`mace-mp0b-runtime-plan-v1` `.e3rs` export in a temporary directory, converts
+them, runs `--ef-model` in both `f64` and `f32`, and checks error rejection.
+
+`--frames` accepts either a JSON array of frame objects or a multi-frame
+`.extxyz` file (parsing `Properties` column layouts for `species`/`Z`/`numbers`
+and `pos:R:3`, mapping standard IUPAC chemical symbols or atomic numbers to `Z`
+with model `type_names` fallback, and requiring `Lattice` whenever any `pbc`
+axis is periodic as well as explicit `pbc` whenever `Lattice` is present). JSON frame objects have `positions`, `cell`, `species`
+(atomic numbers), `pbc`, an optional `subset_sha256` (verified against the
+canonical frame descriptor when supplied; computed in Rust otherwise), and an
+optional `edges` array of `[sender, receiver, [ix, iy, iz]]` (when omitted,
+Rust builds the periodic multi-image neighbor list at the model cutoff; when
+supplied, edges are validated as zero-based symmetric directed pairs).
+`--ef-model`, `--frames`, and `--dtype` may be passed in any order.
+
+### Verification scope
+
+All numerical stages, analytic VJPs (both split `bar_W + dot` and direct
+`bar_r` routes), SO(3) rotation equivariance, periodic multi-image geometry,
+and full production dimensions (`89` species, `128` features) are verified
+offline in `cargo test` and `test_replay.py`. Against a local read-only
+`mace-mp-0b3-medium` `.e3rs` export (never committed to this repository), the
+converted replay model was additionally verified on `water3`, `benzene12`,
+`silicon32`, `silicon128`, `silicon1024`, and the 12-frame moved sequences of
+`benzene12` and `silicon32` (`29` frames total): all pass the `f32` vs `f64`
+energy/force accuracy gates (`max |F32 - F64| <= 6.4e-6 eV/Å`), central
+finite-difference force sweeps (`max err = 8.7e-10 eV/Å` on `water3`), and
+general SO(3) rotation equivariance (`|ΔE| <= 3.6e-15 eV`,
+`max |ΔF| <= 2.9e-14 eV/Å`). Direct comparison against regenerated PyTorch
+`torch_f64` reference rows and paired 1T/4T performance benchmarks against
+`llmlip.rs` were not run on this host (`torch` is not installed here).
