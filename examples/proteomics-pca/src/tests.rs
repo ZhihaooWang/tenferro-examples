@@ -43,4 +43,51 @@ fn invalid_shape_and_nonfinite_data_are_rejected() {
     let mut values = fixture([8.0, 4.0, 4.0]);
     values[0] = f64::NAN;
     assert!(analyze(values, N, P).is_err());
+    assert!(analyze(vec![f64::MAX; 4], 2, 2).is_err());
+}
+
+#[test]
+fn nondyadic_constant_offset_is_exactly_centered() -> Fallible<()> {
+    let n = 10;
+    let p = 16;
+    let raw = (0..p)
+        .flat_map(|j| std::iter::repeat_n(15.1 + j as f64 / 7.3, n))
+        .collect();
+    let r = analyze(raw, n, p)?;
+    assert_eq!((r.svd.rank, r.gram.rank), (0, 0));
+    Ok(())
+}
+
+#[test]
+fn real_matrix_reader_checks_header_and_size() -> Fallible<()> {
+    let mut raw = b"PCAOMICS".to_vec();
+    raw.extend(2u64.to_le_bytes());
+    raw.extend(2u64.to_le_bytes());
+    for a in [1f64, 2., 3., 4.] {
+        raw.extend(a.to_le_bytes());
+    }
+    let (x, n, p) = real::read_matrix(raw.as_slice())?;
+    assert_eq!((n, p, x), (2, 2, vec![1., 2., 3., 4.]));
+    assert!(real::read_matrix(&raw[..raw.len() - 1]).is_err());
+    raw.push(0);
+    assert!(real::read_matrix(raw.as_slice()).is_err());
+    Ok(())
+}
+
+#[test]
+fn nondyadic_offsets_preserve_rank_one_signal() -> Fallible<()> {
+    let n = 10;
+    let p = 16;
+    let raw: Vec<f64> = (0..p)
+        .flat_map(|j| {
+            (0..n)
+                .map(move |i| 15.1 + j as f64 / 1.1 + ((i as f64) - 4.5) * (j as f64 + 1.0) / 777.3)
+        })
+        .collect();
+    let r = analyze(raw, n, p)?;
+    assert_eq!((r.svd.rank, r.gram.rank), (1, 1));
+    assert!(r.svd_reconstruction < 1e-11);
+    assert!(r.gram_reconstruction < 1e-11);
+    assert!(r.svd.singular[1] <= r.svd.cutoff);
+    Ok(())
 }

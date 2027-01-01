@@ -4,10 +4,12 @@
 //! CoreOps conventions (see tenferro-linalg 0.19.1, src/lib.rs).
 
 use std::error::Error;
+use std::path::Path;
 use tenferro_cpu::CpuEngine;
 use tenferro_linalg::prelude::*;
 use tenferro_runtime::CoreOps;
 
+mod real;
 #[cfg(test)]
 mod tests;
 
@@ -44,9 +46,10 @@ fn fixture(singular: [f64; 3]) -> Vec<f64> {
 
 fn center(data: &mut [f64], n: usize) {
     for col in data.chunks_exact_mut(n) {
-        let mean = col.iter().sum::<f64>() / n as f64;
+        let anchor = col[0];
+        let mean_delta = col.iter().map(|v| v - anchor).sum::<f64>() / n as f64;
         for value in col {
-            *value -= mean;
+            *value = (*value - anchor) - mean_delta;
         }
     }
 }
@@ -82,14 +85,20 @@ struct Modes {
     cutoff: f64,
 }
 
-fn svd_modes(x: &TypedTensor<f64>, n: usize, p: usize, engine: &mut CpuEngine) -> Fallible<Modes> {
+fn svd_modes(
+    x: &TypedTensor<f64>,
+    n: usize,
+    p: usize,
+    engine: &mut CpuEngine,
+    roundoff_floor: f64,
+) -> Fallible<Modes> {
     let Svd { u, s, vh } = x.svd(engine)?;
     let k = n.min(p);
     assert_eq!(u.shape(), &[n, k]);
     assert_eq!(s.shape(), &[k]);
     assert_eq!(vh.shape(), &[k, p]);
     let singular = s.host_data()?.to_vec();
-    let cutoff = f64::EPSILON * n.max(p) as f64 * singular[0];
+    let cutoff = (f64::EPSILON * n.max(p) as f64 * singular[0]).max(roundoff_floor);
     let rank = singular.iter().take_while(|&&s| s > cutoff).count();
     let left = u.host_data()?[..n * rank].to_vec();
     let vh = vh.host_data()?;
@@ -110,6 +119,8 @@ fn gram_modes(
     n: usize,
     p: usize,
     engine: &mut CpuEngine,
+    roundoff_floor: f64,
+    check_eigenpairs: bool,
 ) -> Fallible<(Modes, f64)> {
     let values = x.host_data()?;
     let transpose: Vec<f64> = (0..n)
@@ -125,7 +136,7 @@ fn gram_modes(
     let eigenvalues = values.host_data()?;
     let eigvec = vectors.host_data()?;
     let lambda_max = eigenvalues[n - 1].max(0.0);
-    let lambda_cutoff = f64::EPSILON * n.max(p) as f64 * lambda_max;
+    let lambda_cutoff = (f64::EPSILON * n.max(p) as f64 * lambda_max).max(roundoff_floor.powi(2));
     if eigenvalues.iter().any(|&v| v < -lambda_cutoff) {
         return Err("Gram matrix has a negative eigenvalue beyond roundoff cutoff".into());
     }
@@ -155,16 +166,20 @@ fn gram_modes(
     }
 
     // Independently check all eigenpairs, including the null mode.
-    let g = gram.host_data()?;
-    let mut gu = vec![0.0; n * n];
-    let mut ulambda = vec![0.0; n * n];
-    for (j, &lambda) in eigenvalues.iter().enumerate() {
-        for i in 0..n {
-            gu[i + j * n] = (0..n).map(|k| g[i + k * n] * eigvec[k + j * n]).sum();
-            ulambda[i + j * n] = eigvec[i + j * n] * lambda;
+    let residual = if check_eigenpairs {
+        let g = gram.host_data()?;
+        let mut gu = vec![0.0; n * n];
+        let mut ulambda = vec![0.0; n * n];
+        for (j, &lambda) in eigenvalues.iter().enumerate() {
+            for i in 0..n {
+                gu[i + j * n] = (0..n).map(|k| g[i + k * n] * eigvec[k + j * n]).sum();
+                ulambda[i + j * n] = eigvec[i + j * n] * lambda;
+            }
         }
-    }
-    let residual = relative_error(&gu, &ulambda);
+        relative_error(&gu, &ulambda)
+    } else {
+        0.0
+    };
     Ok((
         Modes {
             singular,
@@ -257,8 +272,16 @@ fn analyze(mut raw: Vec<f64>, n: usize, p: usize) -> Fallible<Report> {
             "expected finite column-major samples × features, 2 <= samples <= features".into(),
         );
     }
+    let raw_norm = norm(&raw);
+    if !raw_norm.is_finite() {
+        return Err("matrix norm overflows f64; rescale the input".into());
+    }
+    let roundoff_floor = f64::EPSILON * n.max(p) as f64 * raw_norm;
     center(&mut raw, n);
     let scale = norm(&raw);
+    if !scale.is_finite() {
+        return Err("centered matrix norm overflows f64; rescale the input".into());
+    }
     let center_residual = norm(
         &raw.chunks_exact(n)
             .map(|c| c.iter().sum())
@@ -266,8 +289,8 @@ fn analyze(mut raw: Vec<f64>, n: usize, p: usize) -> Fallible<Report> {
     ) / (scale * (n as f64).sqrt()).max(f64::MIN_POSITIVE);
     let x = TypedTensor::from_vec_col_major(vec![n, p], raw.clone())?;
     let mut engine = CpuEngine::serial();
-    let svd = svd_modes(&x, n, p, &mut engine)?;
-    let (gram, eigen_residual) = gram_modes(&x, n, p, &mut engine)?;
+    let svd = svd_modes(&x, n, p, &mut engine, roundoff_floor)?;
+    let (gram, eigen_residual) = gram_modes(&x, n, p, &mut engine, roundoff_floor, true)?;
     let squared = |m: &Modes| m.singular.iter().map(|s| s * s).collect::<Vec<_>>();
     let common = svd.rank.min(gram.rank);
     let svd_variance = variance_fractions(&svd.singular, scale * scale);
@@ -353,6 +376,18 @@ fn check(
 }
 
 fn main() -> Fallible<()> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if !args.is_empty() {
+        if args.len() != 2 && args.len() != 3 || args[0] != "--matrix" {
+            return Err("usage: proteomics_pca [--matrix PATH [REPEATS]]".into());
+        }
+        let repeats = if args.len() == 3 {
+            args[2].parse()?
+        } else {
+            15
+        };
+        return real::run(Path::new(&args[1]), repeats);
+    }
     for (label, expected, ranks, gram_tol) in [
         ("repeated spectrum", [8.0, 4.0, 4.0], (3, 3), TOL),
         ("weak mode", [8.0, 4.0, 1e-8], (3, 2), 2e-9),
@@ -369,7 +404,24 @@ fn main() -> Fallible<()> {
             report.svd.singular, report.gram.singular
         );
         println!("  direct variance fractions {:?}", report.svd_variance);
-        println!("  errors: spectrum={:.3e}, variance={:.3e}, center={:.3e}, eigen={:.3e}, recon SVD/Gram={:.3e}/{:.3e}, common={:.3e}, sample/feature subspace={:.3e}/{:.3e}, orthogonality SVD/Gram={:.3e}/{:.3e}",report.spectrum_error, report.variance_error,report.center_residual,report.eigen_residual,report.svd_reconstruction,report.gram_reconstruction,report.common_reconstruction,report.sample_subspace,report.feature_subspace,report.svd_orthogonality,report.gram_orthogonality);
+        println!(
+            concat!(
+                "  errors: spectrum={:.3e}, variance={:.3e}, center={:.3e}, eigen={:.3e}, ",
+                "recon SVD/Gram={:.3e}/{:.3e}, common={:.3e}, ",
+                "sample/feature subspace={:.3e}/{:.3e}, orthogonality SVD/Gram={:.3e}/{:.3e}"
+            ),
+            report.spectrum_error,
+            report.variance_error,
+            report.center_residual,
+            report.eigen_residual,
+            report.svd_reconstruction,
+            report.gram_reconstruction,
+            report.common_reconstruction,
+            report.sample_subspace,
+            report.feature_subspace,
+            report.svd_orthogonality,
+            report.gram_orthogonality
+        );
     }
     Ok(())
 }

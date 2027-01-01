@@ -10,4 +10,3 @@ description = "Rank-aware PCA for a small high-dimensional quantitative-omics ma
 tenferro-cpu.workspace = true
 tenferro-linalg.workspace = true
 tenferro-runtime.workspace = true
-tenferro-tensor.workspace = true
